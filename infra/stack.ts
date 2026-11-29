@@ -22,8 +22,7 @@ export class BatchStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: BatchStackProps) {
     super(scope, id, props)
     const profileId = `${props.inferenceProfile}.${props.modelId}`
-    // An inference profile routes requests to several regions, so the policies need the profile
-    // ARN *and* the foundation model ARN with a region wildcard.
+    // An inference profile routes requests to several regions: allow the profile and the model.
     const modelArns = [
       `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/${profileId}`,
       `arn:aws:bedrock:*::foundation-model/${props.modelId}`,
@@ -89,29 +88,25 @@ export class BatchStack extends cdk.Stack {
       ),
     )
     bucket.grantReadWrite(fn)
+
+    // On-demand calls (fewer than 100 records), then the batch job itself.
     fn.addToRolePolicy(
-      new iam.PolicyStatement({
-        // InvokeModel for the on-demand path (fewer than 100 records).
-        actions: ['bedrock:InvokeModel'],
-        resources: modelArns,
-      }),
+      new iam.PolicyStatement({ actions: ['bedrock:InvokeModel'], resources: modelArns }),
     )
+    const jobs = `arn:aws:bedrock:${this.region}:${this.account}:model-invocation-job/*`
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['bedrock:CreateModelInvocationJob'],
-        resources: [
-          `arn:aws:bedrock:${this.region}:${this.account}:model-invocation-job/*`,
-          ...modelArns,
-        ],
+        resources: [jobs, ...modelArns],
       }),
     )
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['bedrock:GetModelInvocationJob', 'bedrock:StopModelInvocationJob'],
-        resources: [`arn:aws:bedrock:${this.region}:${this.account}:model-invocation-job/*`],
+        resources: [jobs],
       }),
     )
-    // The function hands the batch role to Bedrock when it creates a job.
+    // The function needs to hand the batch role to Bedrock.
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['iam:PassRole'],

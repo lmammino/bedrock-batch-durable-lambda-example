@@ -22,8 +22,12 @@ export interface FakeOptions {
   misread?: Set<string>
   /** Emails that come back as an error record (batch) or a failed call (on demand). */
   broken?: Set<string>
+  /** Emails a batch job never gets to: missing from the output (the job ran out of time). */
+  unprocessed?: Set<string>
   /** Polls that report InProgress before a batch job completes. */
   pollsBeforeDone?: number
+  /** Force a final status with no output at all, e.g. 'Expired' or 'Failed'. */
+  endsAs?: string
 }
 
 const bucketKey = (uri: string) => uri.replace(/^s3:\/\/[^/]+\//, '')
@@ -31,12 +35,13 @@ const bucketKey = (uri: string) => uri.replace(/^s3:\/\/[^/]+\//, '')
 export function installFakes(options: FakeOptions) {
   const misread = options.misread ?? new Set()
   const broken = options.broken ?? new Set()
+  const unprocessed = options.unprocessed ?? new Set()
   const pollsBeforeDone = options.pollsBeforeDone ?? 2
   const byText = new Map(options.emails.map((e) => [e.text, e]))
 
   const objects = new Map<string, string>()
   const jobs = new Map<string, { arn: string; inputUri: string; outputUri: string; polls: number }>()
-  const counters = { jobsCreated: 0, invokes: 0 }
+  const counters = { submitCalls: 0, jobsCreated: 0, invokes: 0 }
 
   /** What the model answers for one request: the expected order, or a misread one. */
   const answer = (modelInput: { messages: { content: string }[] }) => {
@@ -70,6 +75,7 @@ export function installFakes(options: FakeOptions) {
   // --- Bedrock batch jobs ---
   const bedrock = mockClient(BedrockClient)
   bedrock.on(CreateModelInvocationJobCommand).callsFake(async (input) => {
+    counters.submitCalls++
     // Like Bedrock, a repeated request with the same token does not create a second job.
     const existing = jobs.get(input.clientRequestToken)
     if (existing) {
@@ -94,9 +100,12 @@ export function installFakes(options: FakeOptions) {
     if (job.polls <= pollsBeforeDone) {
       return { status: 'InProgress' }
     }
+    if (options.endsAs) {
+      return { status: options.endsAs }
+    }
     // Done: write the answers the way Bedrock does, in a folder named after the job, one
-    // .jsonl.out per input file, plus a manifest. Records come back in a different order, and a
-    // failed record is an error line, not a missing line.
+    // .jsonl.out per input file, plus a manifest. Records come back in a different order, a
+    // failed record is an error line, and an unprocessed one is simply not there.
     const jobId = job.arn.split('/').pop()
     const inputPrefix = bucketKey(job.inputUri)
     const outputPrefix = `${bucketKey(job.outputUri)}${jobId}/`
@@ -106,6 +115,7 @@ export function installFakes(options: FakeOptions) {
         .split('\n')
         .filter((l) => l.trim())
         .map((l) => JSON.parse(l) as { recordId: string; modelInput: never })
+        .filter((record) => !unprocessed.has(record.recordId))
         .map((record) => {
           total++
           const { email, modelOutput } = answer(record.modelInput)
@@ -118,7 +128,8 @@ export function installFakes(options: FakeOptions) {
       objects.set(`${outputPrefix}${name}.out`, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`)
     }
     objects.set(`${outputPrefix}manifest.json.out`, JSON.stringify({ totalRecordCount: total }))
-    return { status: broken.size ? 'PartiallyCompleted' : 'Completed' }
+    // Record errors still end as Completed: PartiallyCompleted means some records never ran.
+    return { status: unprocessed.size ? 'PartiallyCompleted' : 'Completed' }
   })
 
   // --- Bedrock on-demand calls ---

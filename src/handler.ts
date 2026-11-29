@@ -109,8 +109,8 @@ export const handler = withDurableExecution(async (event: Event, ctx: DurableCon
   })
 
   if (records >= MIN_BATCH_RECORDS) {
-    // 2a. Submit the job. The deterministic name doubles as idempotency token, so a retried
-    // step gets the same job back instead of starting (and paying for) a second one.
+    // 2a. Submit the job. The deterministic name doubles as idempotency token, so if a retried
+    // step repeats the call, Bedrock ignores it instead of starting (and billing) a second job.
     const jobArn = await ctx.step('submit', async () => {
       const name = `orders-${event.runId}`.slice(0, 63)
       const res = await bedrock.send(
@@ -133,12 +133,12 @@ export const handler = withDurableExecution(async (event: Event, ctx: DurableCon
     })
 
     // 3a. Poll until the job is done. Between two polls the function is suspended: no invocation
-    // runs and nothing is billed, even if the job takes hours.
-    await ctx.waitForCondition(
+    // runs and no Lambda compute is billed, even if the job takes hours.
+    const job = await ctx.waitForCondition(
       'wait-for-job',
       async () => {
-        const job = await bedrock.send(new GetModelInvocationJobCommand({ jobIdentifier: jobArn }))
-        const status = job.status ?? 'Unknown'
+        const res = await bedrock.send(new GetModelInvocationJobCommand({ jobIdentifier: jobArn }))
+        const status = res.status ?? 'Unknown'
         return { status, done: TERMINAL.has(status) }
       },
       {
@@ -149,6 +149,10 @@ export const handler = withDurableExecution(async (event: Event, ctx: DurableCon
             : { shouldContinue: true, delay: { seconds: attempt <= 10 ? 60 : 300 } },
       },
     )
+    // Failed, Stopped or Expired: there is nothing (or nothing reliable) to collect.
+    if (job.status !== 'Completed' && job.status !== 'PartiallyCompleted') {
+      throw new Error(`Batch job ${jobArn} ended as ${job.status}`)
+    }
   } else {
     // 2b. Too few records for a batch job: call the model directly, and write the answers in the
     // same format a batch job would, so the next step does not care which path made them.
@@ -179,12 +183,14 @@ export const handler = withDurableExecution(async (event: Event, ctx: DurableCon
   }
 
   // 4. Parse and check the answers. Batch output lands in output/<job id>/records.jsonl.out, in
-  // no particular order, and failed records are error lines rather than missing lines.
+  // no particular order. A failed record is an error line; an unprocessed one is missing.
   return ctx.step('collect', async () => {
     const results: string[] = []
     const count = { ok: 0, review: 0, failed: 0 }
+    const seen = new Set<string>()
     for (const key of (await listKeys(`${dir}/output/`)).filter((k) => k.endsWith('.jsonl.out'))) {
       for (const r of parseJsonl<OutputRecord>(await getText(key))) {
+        seen.add(r.recordId)
         const text = r.modelOutput?.content[0]?.text
         let order: Order | undefined
         try {
@@ -201,6 +207,15 @@ export const handler = withDurableExecution(async (event: Event, ctx: DurableCon
         const status = checksFailed.length ? 'review' : 'ok'
         count[status]++
         results.push(JSON.stringify({ id: r.recordId, status, checksFailed, order }))
+      }
+    }
+    // Records with no output line at all (e.g. a job that timed out as PartiallyCompleted).
+    for (const { recordId } of parseJsonl<{ recordId: string }>(
+      await getText(`${dir}/input/records.jsonl`),
+    )) {
+      if (!seen.has(recordId)) {
+        count.failed++
+        results.push(JSON.stringify({ id: recordId, status: 'failed', error: 'no output' }))
       }
     }
     await putText(`${dir}/results.jsonl`, `${results.join('\n')}\n`)

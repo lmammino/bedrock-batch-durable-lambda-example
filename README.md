@@ -9,13 +9,16 @@ at half the on-demand price:
 
 1. **`prepare`** turns the input emails into a batch JSONL file in S3.
 2. **`submit`** creates the Bedrock batch job. The job name doubles as the idempotency token, so
-   a retried step can't start a second job.
+   if a retried step repeats the call, Bedrock ignores it instead of starting a second job.
 3. **`wait-for-job`** polls the job with `waitForCondition`. Between polls the function is
-   suspended: no invocation runs and nothing is billed, even if the job takes hours.
+   suspended: no invocation runs and no Lambda compute is billed, even if the job takes hours.
+   If the job ends `Failed`, `Stopped` or `Expired`, the run fails instead of reporting an
+   empty success.
 4. **`on-demand`** replaces steps 2 and 3 when there are fewer than 100 records (Bedrock rejects
    smaller batch jobs). It writes the answers in the same format a batch job would.
 5. **`collect`** parses every answer, runs deterministic checks (lines add up to the total, valid
-   currency and date) and marks each order `ok`, `review` or `failed`.
+   currency and date) and marks each order `ok`, `review` or `failed`. Records the job never
+   processed (a `PartiallyCompleted` job ran out of time) are `failed` too.
 
 ## Layout
 
@@ -54,6 +57,8 @@ and replayed, so the tests check what matters for your bill:
 - 150 emails go through **one** batch job, even though the handler runs several times.
 - Results are matched by `recordId` although the fake Bedrock returns them out of order, and an
   error record or a misread total ends up as `failed` or `review` instead of breaking the run.
+- Records a `PartiallyCompleted` job never processed are reported as `failed`, and an
+  `Expired` job fails the run.
 - 20 emails skip batch and make exactly 20 on-demand calls.
 
 The test script uses `--test-isolation=none`: with the default per-file subprocess, the
@@ -101,8 +106,8 @@ Everything a run writes lives under `runs/<runId>/` and expires after 30 days.
 ## Cost
 
 You pay for the tokens (batch at 50% of the on-demand price for the models that support it), a
-few seconds of Lambda compute per invocation, and S3. While the function waits for the batch job
-it is suspended and not billed. A run of 150 short emails costs cents, but check the
+few seconds of Lambda compute per invocation, durable operations and checkpoint storage, and S3.
+While the function waits for the batch job it is suspended, so no Lambda compute is billed. A run of 150 short emails costs cents, but check the
 [Bedrock pricing](https://aws.amazon.com/bedrock/pricing/) for your model before running large
 inputs.
 

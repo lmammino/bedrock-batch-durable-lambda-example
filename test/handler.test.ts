@@ -56,6 +56,7 @@ describe('the workflow', () => {
 
     assert.deepEqual(summary, { records: 150, ok: 146, review: 3, failed: 1 })
     // One job, even though the handler ran several times: the submit step was not repeated.
+    assert.equal(fakes.counters.submitCalls, 1)
     assert.equal(fakes.counters.jobsCreated, 1)
     assert.equal(fakes.counters.invokes, 0)
     assert.ok(state.invocations > 1, 'the batch wait must suspend the function and replay it')
@@ -80,6 +81,38 @@ describe('the workflow', () => {
         assert.deepEqual(r.order, email.expected)
       }
     }
+  })
+
+  it('marks records a partially completed job never processed as failed', async () => {
+    const emails = generateEmails(120)
+    const unprocessed = new Set(['email-0100', 'email-0110'])
+    fakes = installFakes({ emails, unprocessed })
+    fakes.put('input/emails.jsonl', toJsonl(emails))
+
+    const runner = new LocalDurableTestRunner({ handlerFunction: counting().handlerFunction })
+    const result = await runner.run({ payload: { runId: 'test-partial', inputKey: 'input/emails.jsonl' } })
+
+    assert.deepEqual(result.getResult(), { records: 120, ok: 118, review: 0, failed: 2 })
+    const missing = fakes.objects
+      .get('runs/test-partial/results.jsonl')
+      ?.split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((r) => r.error === 'no output')
+      .map((r) => r.id)
+    assert.deepEqual(missing?.sort(), [...unprocessed].sort())
+  })
+
+  it('fails the run when the batch job expires', async () => {
+    const emails = generateEmails(120)
+    fakes = installFakes({ emails, endsAs: 'Expired' })
+    fakes.put('input/emails.jsonl', toJsonl(emails))
+
+    const runner = new LocalDurableTestRunner({ handlerFunction: counting().handlerFunction })
+    const result = await runner.run({ payload: { runId: 'test-expired', inputKey: 'input/emails.jsonl' } })
+
+    assert.match(result.getError().errorMessage ?? '', /ended as Expired/)
+    assert.equal(fakes.objects.has('runs/test-expired/results.jsonl'), false)
   })
 
   it('calls the model on demand below 100 records', async () => {
